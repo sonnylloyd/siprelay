@@ -67,6 +67,26 @@ export class RegistrationStore {
 
   private readonly listeners = new Set<(binding: RegistrationBinding) => void>();
 
+  private readonly removalListeners = new Set<(binding: RegistrationBinding) => void>();
+
+  public onRemoved(listener: (binding: RegistrationBinding) => void): () => void {
+    this.removalListeners.add(listener);
+    return () => this.removalListeners.delete(listener);
+  }
+
+  /** A dead stream is not an unregistration. Keep only the accepted lease and push route. */
+  public markDisconnected(socket: Socket): void {
+    for (const account of this.bindings.values()) {
+      for (const binding of account.values()) {
+        if (binding.socket !== socket) continue;
+        binding.socket = undefined;
+        binding.clientAddress = '';
+        binding.clientPort = 0;
+        binding.dormant = true;
+      }
+    }
+  }
+
   public onRegistered(listener: (binding: RegistrationBinding) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -116,15 +136,15 @@ export class RegistrationStore {
   public remove(domain: string, user: string, id?: string): boolean {
     const key = this.buildKey(domain, user);
     const account = this.bindings.get(key);
-    if (id === undefined) {
-      if (account) for (const binding of account.values()) this.persist(binding, true);
-      return this.bindings.delete(key);
-    }
-    const binding = account?.get(id);
-    if (binding) this.persist(binding, true);
-    const removed = account?.delete(id) ?? false;
+    const matching = id === undefined ? undefined : account?.get(id);
+    const removed = id === undefined ? [...(account?.values() ?? [])] : matching ? [matching] : [];
+    const changed = id === undefined ? this.bindings.delete(key) : account?.delete(id) ?? false;
     if (account?.size === 0) this.bindings.delete(key);
-    return removed;
+    for (const binding of removed) {
+      this.persist(binding, true);
+      for (const listener of this.removalListeners) listener(binding);
+    }
+    return changed;
   }
 
   public get(domain: string, user: string): RegistrationBinding | undefined {

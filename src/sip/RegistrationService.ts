@@ -59,7 +59,7 @@ export class RegistrationService {
       client: { ...client, transport: client.transport ?? 'UDP' },
       contact: sipMsg.getContactHeaders()[0],
       contacts: sipMsg.getContactHeaders(),
-      requestedExpiry: this.getRegistrationExpiry(sipMsg),
+      requestedExpiry: this.mode === 'path' ? this.extractExpiresHeader(sipMsg) : this.getRegistrationExpiry(sipMsg),
       timeout,
     });
   }
@@ -93,6 +93,7 @@ export class RegistrationService {
 
   private storeRegistration(pending: PendingRegistration, response: SipMessage, expires: number, acceptedContact?: string): void {
     this.store.upsert({
+      dormant: false,
       ...(this.mode === 'path' ? { id: splitNameAddress(pending.contact!)?.uri, flowToken: pending.client.flowToken } : {}),
       domain: pending.domain,
       user: pending.user,
@@ -112,12 +113,15 @@ export class RegistrationService {
 
   private applyPathBindings(pending: PendingRegistration, response: SipMessage): void {
     for (const contact of pending.contacts) {
-      const uri = splitNameAddress(contact)!.uri;
+      const requested = splitNameAddress(contact)!;
+      const uri = requested.uri;
+      const requestedExpires = requested.parameters.match(/(?:^|;)\s*expires\s*=\s*(\d+)\s*(?:;|$)/i)?.[1];
+      const unregister = requestedExpires !== undefined ? Number(requestedExpires) === 0 : pending.requestedExpiry === 0;
       const accepted = response.getContactHeaders().find(value => splitNameAddress(value)?.uri === uri);
       const parameters = accepted ? splitNameAddress(accepted)?.parameters : undefined;
       const declared = parameters?.match(/(?:^|;)\s*expires\s*=\s*(\d+)\s*(?:;|$)/i)?.[1];
       const expires = declared !== undefined ? Number(declared) : this.extractExpiresHeader(response);
-      if (expires === 0 || (!accepted && /;\s*expires\s*=\s*0\s*(?:;|$)/i.test(contact))) {
+      if (expires === 0 || (!accepted && unregister)) {
         this.store.remove(pending.domain, pending.user, uri); continue;
       }
       if (!accepted || expires === null || !Number.isSafeInteger(expires) || expires < 0 || expires > 0xffff_ffff) continue;

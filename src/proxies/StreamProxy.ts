@@ -434,6 +434,7 @@ export class StreamProxy extends BaseProxy {
   }
 
   private cleanupSocketClients(socket: Socket): void {
+    this.registrationStore.markDisconnected(socket);
     for (const [transactionKey, info] of this.clientMap.entries()) {
       if (info.socket === socket || info.responseSocket === socket) {
         this.removeClient(transactionKey);

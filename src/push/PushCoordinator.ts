@@ -44,6 +44,7 @@ export class PushCoordinator {
   private readonly waitMs: number;
   private readonly maxEntries: number;
   private readonly unsubscribe: () => void;
+  private readonly unsubscribeRemoved: () => void;
 
   constructor(
     store: RegistrationStore,
@@ -54,6 +55,15 @@ export class PushCoordinator {
     this.waitMs = options.waitMs ?? DEFAULT_WAIT_MS;
     this.maxEntries = options.maxEntries ?? DEFAULT_MAX_ENTRIES;
     this.unsubscribe = store.onRegistered(binding => this.handleRegistration(binding));
+    this.unsubscribeRemoved = store.onRemoved(binding => {
+      for (const entry of this.entries.values()) {
+        if ((entry.state.kind === 'waiting' || entry.state.kind === 'resuming')
+          && entry.binding.domain.toLowerCase() === binding.domain.toLowerCase()
+          && entry.binding.user === binding.user && entry.binding.id === binding.id) {
+          this.rejectEntry(entry, 480, 'Temporarily Unavailable');
+        }
+      }
+    });
   }
 
   /** Share ACK/CANCEL/INVITE policy across transports; the caller owns network I/O. */
@@ -120,6 +130,7 @@ export class PushCoordinator {
 
   dispose(): void {
     this.unsubscribe();
+    this.unsubscribeRemoved();
     for (const entry of this.entries.values()) clearTimeout(entry.timer);
     this.entries.clear();
   }

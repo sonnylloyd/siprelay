@@ -151,3 +151,77 @@ it('passes the configured CA bundle to upstream TLS validation without disabling
   f.client.data(sipRequest().toBuffer()); await flushAsync();
   expect(f.connect).toHaveBeenCalledWith(expect.objectContaining({ ca, rejectUnauthorized: true, servername: 'pbx.example.test' }));
 });
+
+it.each([false, true])(
+  'retains a seven-day sleeping Path lease and routes CANCEL after wake-up (TLS=%s)',
+  async tlsMode => {
+    let now = 1700000000000;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const f = fixture(tlsMode, true),
+      contact = `<sip:device@phone;transport=${tlsMode ? 'tls' : 'tcp'};pn-provider=fcm;pn-param=project;pn-prid=device-token>`;
+    const register = sipRequest({ method: 'REGISTER', callId: 'long-register' });
+    register.setHeader('Supported', 'path');
+    register.setHeader('Contact', contact);
+    register.setHeader('Expires', '604800');
+    f.client.data(register.toBuffer());
+    await flushAsync();
+    const initial = new SipMessage(f.upstream.rawWrites[0]),
+      path = initial.getFirstHeader('Path')!,
+      response = sipResponse(initial);
+    response.setHeader('Contact', contact + ';expires=604800');
+    f.upstream.data(response.toBuffer());
+    await flushAsync();
+    const acceptedExpiry = now + 604800000;
+    f.client.destroy();
+    expect(f.registrations.get('pbx.internal', 'alice')).toMatchObject({
+      dormant: true,
+      expiresAt: acceptedExpiry,
+    });
+    now += 6 * 86400000;
+    const incoming = sipRequest({ target: 'device@phone', callId: 'seven-day-wake' });
+    incoming.setHeader('Route', path);
+    f.upstream.data(incoming.toBuffer());
+    await flushAsync();
+    expect(f.sender.send).toHaveBeenCalledOnce();
+    const fresh = new FakeTlsSocket();
+    fresh.remoteAddress = '198.51.100.77';
+    fresh.remotePort = 5099;
+    f.server.accept(fresh);
+    const refresh = sipRequest({ method: 'REGISTER', callId: 'fresh-long-register' });
+    refresh.setHeader('Supported', 'path');
+    refresh.setHeader('Contact', contact);
+    refresh.setHeader('Expires', '604800');
+    fresh.data(refresh.toBuffer());
+    await flushAsync();
+    expect(fresh.writes).toEqual([]);
+    const forwarded = new SipMessage(f.upstream.rawWrites.at(-1)!),
+      updated = sipResponse(forwarded);
+    updated.setHeader('Contact', contact + ';expires=600');
+    f.upstream.data(updated.toBuffer());
+    await flushAsync();
+    expect(fresh.writes[0]).toContain('200 OK');
+    expect(fresh.writes[1]).toContain('Call-ID: seven-day-wake');
+    expect(f.registrations.get('pbx.internal', 'alice')!.expiresAt).toBe(now + 600000);
+    fresh.data(sipResponse(new SipMessage(fresh.rawWrites[1]), 100, 'Trying').toBuffer());
+    await flushAsync();
+    const cancel = sipRequest({
+      method: 'CANCEL',
+      target: 'device@phone',
+      callId: 'seven-day-wake',
+    });
+    cancel.setHeader('Route', path);
+    f.upstream.data(cancel.toBuffer());
+    await flushAsync();
+    expect(fresh.writes.at(-1)).toContain('CANCEL sip:device@phone');
+    const unknown = sipRequest({
+      method: 'CANCEL',
+      target: 'device@phone',
+      callId: 'unknown-cancel',
+    });
+    unknown.setHeader('Route', path);
+    f.upstream.data(unknown.toBuffer());
+    await flushAsync();
+    expect(f.upstream.writes.at(-1)).toContain('481 Call/Transaction Does Not Exist');
+    fresh.destroy();
+  },
+);
