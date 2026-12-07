@@ -1,0 +1,39 @@
+# Explicit opt-in override. Requires Docker Compose >=2.33.1 (gw_priority).
+# docker compose -f docker-compose.yml -f examples/rtpengine/compose.yaml up --build -d
+services:
+  siprelay:
+    environment:
+      MEDIA_MODE: rtpengine
+      RTPENGINE_HOST: rtpengine-control
+      RTPENGINE_PORT: 2223
+    networks:
+      sip-net: {}
+      media-control: {}
+    depends_on:
+      - rtpengine
+  rtpengine:
+    image: siprelay-rtpengine:local
+    build:
+      context: .
+      dockerfile: examples/rtpengine/Dockerfile
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp:mode=1777]
+    environment:
+      RTPENGINE_PUBLIC_ADDRESS: ${RTPENGINE_PUBLIC_ADDRESS:?Set the public media IP}
+      RTPENGINE_PORT_MIN: ${RTPENGINE_PORT_MIN:-20000}
+      RTPENGINE_PORT_MAX: ${RTPENGINE_PORT_MAX:-20999}
+      RTPENGINE_SESSION_TTL_SECONDS: ${RTPENGINE_SESSION_TTL_SECONDS:-86400}
+    ports:
+      - "${RTPENGINE_PORT_MIN:-20000}-${RTPENGINE_PORT_MAX:-20999}:${RTPENGINE_PORT_MIN:-20000}-${RTPENGINE_PORT_MAX:-20999}/udp"
+    networks:
+      sip-net:
+        aliases: [rtpengine-media]
+        gw_priority: 1
+      media-control:
+        aliases: [rtpengine-control]
+networks:
+  media-control:
+    internal: true

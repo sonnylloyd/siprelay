@@ -1,3 +1,4 @@
+import { MediaHandler } from '../media/types';
 import { checkProxyRequest } from '../sip/ProxyRequestPolicy';
 import { PushCoordinator } from '../push/PushCoordinator';
 import { RegistrationBinding } from '../store';
@@ -15,7 +16,8 @@ interface UdpTransport {
   send(message: Buffer, port: number, address: string): void;
 }
 
-interface UdpProxyOptions {
+export interface UdpProxyOptions {
+  media?: MediaHandler;
   socket?: UdpTransport;
   pushCoordinator?: PushCoordinator;
 }
@@ -34,7 +36,7 @@ export class UdpProxy extends BaseProxy {
     registrationStore: RegistrationStore,
     options: UdpProxyOptions = {}
   ) {
-    super(records, logger, registrationStore);
+    super(records, logger, registrationStore, options.media);
     this.config = config;
     this.udpSocket = options.socket ?? dgram.createSocket('udp4');
     this.pushCoordinator = options.pushCoordinator;
@@ -128,7 +130,7 @@ export class UdpProxy extends BaseProxy {
     })) return;
 
     this.logger.debug(`Forwarding SIP request to PBX ${record.ip} (branch ${branch})`);
-    if (!this.transactions.forward(sipMsg, serverKey, this.buildUpstreamKey(record), false, packet => this.udpSocket.send(packet, record.udpPort!, record.ip))) this.removeClient(sipMsg.getTransactionKey());
+    if (!this.transactions.forward(sipMsg, serverKey, this.buildUpstreamKey(record), false, packet => this.udpSocket.send(packet, record.udpPort!, record.ip), { scope: destinationHost, source: 'external', sourceFlow: flow, destinationFlow: `pbx:${destinationHost.toLowerCase()}`, sourceAddress: rinfo.address, destinationAddress: record.ip })) this.removeClient(sipMsg.getTransactionKey());
   }
 
   private handleSipResponse(
@@ -220,7 +222,7 @@ export class UdpProxy extends BaseProxy {
     if (sipMsg.getMethod() !== 'ACK' && sipMsg.getCallId() && !this.storeClient(sipMsg.getTransactionKey(), rinfo.address, responsePort, {
       proxyBranch: branch, upstreamKey: this.buildClientUpstreamKey(binding), dialog, managed: true,
     })) return;
-    if (!this.transactions.forward(sipMsg, serverKey, this.buildClientUpstreamKey(binding), false, packet => this.udpSocket.send(packet, binding.clientPort, binding.clientAddress))) this.removeClient(sipMsg.getTransactionKey());
+    if (!this.transactions.forward(sipMsg, serverKey, this.buildClientUpstreamKey(binding), false, packet => this.udpSocket.send(packet, binding.clientPort, binding.clientAddress), { scope: binding.domain, source: 'internal', sourceFlow: `pbx:${binding.domain.toLowerCase()}`, destinationFlow: this.buildClientUpstreamKey(binding), sourceAddress: rinfo.address, destinationAddress: binding.clientAddress })) this.removeClient(sipMsg.getTransactionKey());
   }
 
   private sendResponse(message: SipMessage, peer: { address: string; port: number }, status: number, reason: string): void {

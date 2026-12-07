@@ -1,3 +1,6 @@
+import { splitNameAddress, parseSipUri } from '../SipUri';
+import { randomBytes } from 'node:crypto';
+import { MediaContext, MediaError, MediaHandler } from '../../media/types';
 import { SipMessage } from '../SipMessage';
 
 export type SendPacket = (packet: Buffer) => void | Promise<void>;
@@ -26,6 +29,12 @@ interface ClientTransaction {
   acknowledgement?: Buffer;
   cancelRequested: boolean;
   cancelSent: boolean;
+  preparing?: boolean;
+  media?: MediaContext;
+  responseQueue?: Promise<void>;
+  pendingResponses?: number;
+  mediaAbortedTags?: Set<string>;
+
   timers: Map<string, Timer>;
 }
 export interface TransactionOptions {
@@ -36,6 +45,7 @@ export interface TransactionOptions {
   maxEntries?: number;
   onError?: (error: unknown) => void;
   onClientTerminated?: (key: string) => void;
+  media?: MediaHandler;
 }
 
 /** One-hop RFC 3261 transactions, with RFC 6026 accepted states and RFC 4320 timeouts.
@@ -134,25 +144,58 @@ export class TransactionLayer {
     return true;
   }
 
-  forward(request: SipMessage, serverKey: string, peer: string, reliable: boolean, send: SendPacket): boolean {
-    if (request.getMethod() === 'ACK') { this.send(send, request.toBuffer()); return true; }
+  forward(request: SipMessage, serverKey: string, peer: string, reliable: boolean, send: SendPacket, media?: MediaContext): boolean {
+    if (request.getMethod() === 'ACK') {
+      if (this.options.media && media) {
+        const copy = request.clone();
+        void this.options.media.request(copy, media).then(() => this.send(send, copy.toBuffer()))
+          .catch(() => this.options.onError?.(new MediaError()));
+      } else this.send(send, request.toBuffer());
+      return true;
+    }
     const server = this.servers.get(serverKey);
     if (!server || server.state !== 'proceeding') return false;
+    if (server.client) return true; // A deferred delivery callback may run again; the transaction already owns its request.
     if (this.clients.size >= this.maxEntries) {
       this.respond(server, new SipMessage(server.request.createResponse(503, 'Service Unavailable')));
       return false;
     }
-    this.startClient(request, server, peer, reliable, send);
+    this.startClient(request, server, peer, reliable, send, media);
     return true;
   }
 
   /** Returns false for unmatched, spoofed, hop-local or duplicate responses. */
   receiveResponse(message: SipMessage, peer: string, onValidated?: () => void): boolean {
+    return this.processResponse(message, peer, onValidated);
+  }
+
+  private processResponse(message: SipMessage, peer: string, onValidated?: () => void, mediaProcessed = false): boolean {
     const client = this.clients.get(message.getTransactionKey());
     if (!client || client.peer !== peer || message.getFromTag() !== client.request.getFromTag()
       || (client.request.getToTag() && message.getToTag() !== client.request.getToTag())) return false;
     const status = message.getStatusCode();
     if (!status) return false;
+    if (this.options.media && client.media && !mediaProcessed) {
+      if ((client.pendingResponses ?? 0) >= 32) return false;
+      client.pendingResponses = (client.pendingResponses ?? 0) + 1;
+      const copy = message.clone();
+      client.responseQueue = (client.responseQueue ?? Promise.resolve()).then(async () => {
+        if (this.clients.get(client.key) !== client) return;
+        try {
+          if (client.mediaAbortedTags && status >= 200 && status < 300 && client.request.getMethod() === 'INVITE') {
+            this.terminateMediaDialog(client, copy); return;
+          }
+          if (!['completed'].includes(client.state)) await this.options.media!.response(copy, client.request, client.media!);
+          if (this.clients.get(client.key) !== client) return;
+          // Synchronous re-entry after the asynchronous media operation; never expose original SDP.
+          this.processResponse(copy, peer, onValidated, true);
+        } catch {
+          this.options.onError?.(new MediaError());
+          this.mediaResponseFailed(client, copy);
+        }
+      }).finally(() => { client.pendingResponses!--; }).catch(() => {});
+      return false;
+    }
     const invite = client.request.getMethod() === 'INVITE';
     if (client.state === 'completed') {
       if (invite && status >= 300 && client.acknowledgement) this.send(client.send, client.acknowledgement);
@@ -196,16 +239,84 @@ export class TransactionLayer {
     for (const server of [...this.servers.values()]) this.removeServer(server);
   }
 
-  private startClient(request: SipMessage, server: ServerTransaction | undefined, peer: string, reliable: boolean, send: SendPacket): void {
+  private startClient(request: SipMessage, server: ServerTransaction | undefined, peer: string, reliable: boolean, send: SendPacket, media?: MediaContext): void {
     const invite = request.getMethod() === 'INVITE';
     const client: ClientTransaction = { key: request.getTransactionKey(), request: request.clone(), server, peer, reliable, send,
-      state: invite ? 'calling' : 'trying', cancelRequested: false, cancelSent: false, timers: new Map() };
+      state: invite ? 'calling' : 'trying', cancelRequested: false, cancelSent: false, timers: new Map(), media };
     this.clients.set(client.key, client);
     if (server) { server.client = client; this.cancelTimer(server, 'routing'); }
-    this.schedule(client, invite ? 'B' : 'F', 64 * this.t1, () => this.timeout(client));
-    if (invite) this.scheduleTimerC(client);
-    if (!reliable) this.retransmitRequest(client, this.t1);
-    this.send(send, request.toBuffer(), () => this.transportFailure(client));
+    const begin = () => {
+      this.schedule(client, invite ? 'B' : 'F', 64 * this.t1, () => this.timeout(client));
+      if (invite) this.scheduleTimerC(client);
+      if (!reliable) this.retransmitRequest(client, this.t1);
+      this.send(send, client.request.toBuffer(), () => this.transportFailure(client));
+    };
+    if (!this.options.media || !media) { begin(); return; }
+    client.preparing = true;
+    void this.options.media.request(client.request, media).then(() => {
+      client.preparing = false;
+      if (this.clients.get(client.key) !== client || (invite && client.cancelRequested)) {
+        this.cleanupMedia(client);
+        if (server && server.state === 'proceeding') this.respond(server, new SipMessage(server.request.createResponse(487, 'Request Terminated')));
+        this.removeClient(client); return;
+      }
+      begin();
+    }).catch(error => {
+      client.preparing = false;
+      this.cleanupMedia(client);
+      if (this.clients.get(client.key) !== client) return;
+      const failure = error instanceof MediaError ? error : new MediaError();
+      if (server) this.respond(server, new SipMessage(server.request.createResponse(failure.status, failure.reason)));
+      this.removeClient(client);
+    });
+  }
+
+  private cleanupMedia(client: ClientTransaction): void {
+    if (this.options.media && client.media) void this.options.media.failed(client.request, client.media)
+      .catch(() => this.options.onError?.(new MediaError()));
+  }
+
+  private mediaResponseFailed(client: ClientTransaction, response: SipMessage): void {
+    if (this.clients.get(client.key) !== client) return;
+    const status = response.getStatusCode()!;
+    if (client.request.getMethod() === 'INVITE' && status >= 200 && status < 300) {
+      client.mediaAbortedTags ??= new Set();
+      this.terminateMediaDialog(client, response);
+    } else if (client.request.getMethod() === 'INVITE' && status < 200) this.sendCancel(client);
+    else if (client.request.getMethod() === 'INVITE' && status >= 300) {
+      client.acknowledgement = this.makeControl(client.request, 'ACK', response.getFirstHeader('To')).toBuffer();
+      this.send(client.send, client.acknowledgement);
+    }
+    if (this.options.media?.aborted && client.media) void this.options.media.aborted(client.request, response, client.media)
+      .catch(() => this.options.onError?.(new MediaError()));
+    else this.cleanupMedia(client);
+    this.clearTimers(client);
+    client.state = 'completed';
+    if (client.server) this.respond(client.server, new SipMessage(client.server.request.createResponse(502, 'Bad Gateway')));
+    this.schedule(client, 'media-failure', 64 * this.t1, () => this.removeClient(client));
+  }
+
+  /** Tear down a peer's accepted dialog when its SDP cannot be safely forwarded. Transport remains pinned. */
+  private terminateMediaDialog(client: ClientTransaction, response: SipMessage): void {
+    const tag = response.getToTag();
+    if (!tag) return;
+    const ack = this.makeControl(client.request, 'ACK', response.getFirstHeader('To'));
+    const target = splitNameAddress(response.getContactHeaders()[0] ?? '')?.uri;
+    if (target && parseSipUri(target)) ack.startLine = `ACK ${target} SIP/2.0`;
+    const ownRoute = client.request.getFirstHeader('Record-Route');
+    const routes = response.getHeader('Record-Route').filter(route => route !== ownRoute).reverse();
+    ack.removeHeader('Route');
+    if (routes.length) ack.setHeader('Route', routes);
+    ack.setHeader('Via', client.request.getTopVia()!.replace(/branch=[^; ,]+/, `branch=z9hG4bK${randomBytes(16).toString('hex')}`));
+    this.send(client.send, ack.toBuffer());
+    if (client.mediaAbortedTags?.has(tag)) return;
+    client.mediaAbortedTags?.add(tag);
+    const bye = ack.clone();
+    bye.startLine = bye.startLine.replace(/^ACK /, 'BYE ');
+    bye.setHeader('CSeq', `${Number(client.request.getCSeqNumber() ?? 0) + 1} BYE`);
+    bye.setHeader('Via', ack.getTopVia()!.replace(/branch=[^; ,]+/, `branch=z9hG4bK${randomBytes(16).toString('hex')}`));
+    if (this.clients.size < this.maxEntries) this.startClient(bye, undefined, client.peer, client.reliable, client.send);
+    else this.send(client.send, bye.toBuffer());
   }
 
   private retransmitRequest(client: ClientTransaction, delay: number): void {
@@ -272,6 +383,7 @@ export class TransactionLayer {
   }
 
   private timeout(client: ClientTransaction): void {
+    this.cleanupMedia(client);
     if (client.server) {
       // RFC 4320: do not generate non-INVITE 408 responses.
       if (client.request.getMethod() === 'INVITE') this.respond(client.server, new SipMessage(client.server.request.createResponse(408, 'Request Timeout')));
@@ -282,6 +394,7 @@ export class TransactionLayer {
 
   private transportFailure(client: ClientTransaction): void {
     if (this.clients.get(client.key) !== client) return;
+    this.cleanupMedia(client);
     if (client.server) this.respond(client.server, new SipMessage(client.server.request.createResponse(503, 'Service Unavailable')));
     this.removeClient(client);
   }

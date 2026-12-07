@@ -1,3 +1,4 @@
+import { readMediaMode, readRtpengineConfiguration } from '../media/configuration';
 import dotenv from 'dotenv';
 import { isIP } from 'node:net';
 
@@ -41,6 +42,7 @@ export class Config {
 
   public readonly PROXY_IP: string = process.env.PROXY_IP || '127.0.0.1';
   public readonly MEDIA_MODE = readMediaMode();
+  public readonly RTPENGINE = readRtpengineConfiguration(this.MEDIA_MODE);
 }
 
 function readPushStorage(): 'memory' | 'sqlite' | 'mysql' {
@@ -53,13 +55,6 @@ function readMysqlPort(): number {
   const port = Number(process.env.PUSH_MYSQL_PORT ?? 3306);
   if (process.env.PUSH_STORAGE === 'mysql' && (!Number.isInteger(port) || port < 1 || port > 65535)) throw new Error('PUSH_MYSQL_PORT must be a valid port');
   return port;
-}
-
-function readMediaMode(): 'passthrough' {
-  if (process.env.MEDIA_MODE && process.env.MEDIA_MODE !== 'passthrough') {
-    throw new Error('Only MEDIA_MODE=passthrough is supported; SIPRelay does not relay RTP');
-  }
-  return 'passthrough';
 }
 
 function readRegistrationMode(): 'path' | 'contact' {

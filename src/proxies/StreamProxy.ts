@@ -1,3 +1,4 @@
+import { MediaHandler } from '../media/types';
 import { checkProxyRequest } from '../sip/ProxyRequestPolicy';
 import { PushCoordinator } from '../push/PushCoordinator';
 import { RegistrationService } from '../sip/RegistrationService';
@@ -15,6 +16,7 @@ type ConnectionListener = (socket: Socket) => void;
 type ServerFactory = (options: tls.TlsOptions, listener: ConnectionListener) => net.Server;
 
 export type StreamProxyOverrides = {
+  media?: MediaHandler;
   transport?: 'TCP' | 'TLS';
   tlsOptions?: tls.TlsOptions;
   pushCoordinator?: PushCoordinator;
@@ -46,7 +48,7 @@ export class StreamProxy extends BaseProxy {
     registrationStore: RegistrationStore,
     overrides: StreamProxyOverrides = {}
   ) {
-    super(records, logger, registrationStore);
+    super(records, logger, registrationStore, overrides.media);
     this.config = config;
     this.transport = overrides.transport ?? 'TLS';
     this.upstreamCa = this.transport === 'TLS' && config.SIP_TLS_CA_PATH ? fs.readFileSync(config.SIP_TLS_CA_PATH) : undefined;
@@ -189,7 +191,7 @@ export class StreamProxy extends BaseProxy {
       const transaction = this.getClient(sipMessage.getTransactionKey());
       if (transaction) transaction.responseSocket = upstream;
       if (socket.destroyed) return;
-      if (!this.transactions.forward(sipMessage, serverKey, this.tlsFlow(upstream), true, packet => this.writeToSocket(upstream, packet))) this.removeClient(sipMessage.getTransactionKey());
+      if (!this.transactions.forward(sipMessage, serverKey, this.tlsFlow(upstream), true, packet => this.writeToSocket(upstream, packet), { scope: destinationHost, source: 'external', sourceFlow: flow, destinationFlow: `pbx:${destinationHost.toLowerCase()}`, sourceAddress: socket.remoteAddress ?? '', destinationAddress: record.ip })) this.removeClient(sipMessage.getTransactionKey());
       this.resetIdleTimer(upstreamKey, upstream);
     } catch (error) {
       this.logger.error(`Error forwarding SIP TLS message to ${record.ip}:${record.tlsPort}`, error);
@@ -423,7 +425,7 @@ export class StreamProxy extends BaseProxy {
     if (message.getMethod() !== 'ACK' && !this.storeClient(message.getTransactionKey(), source.remoteAddress ?? 'pbx', source.remotePort ?? 5061, {
       proxyBranch: branch, transportSocket: source, responseSocket: destination, dialog, managed: true,
     })) return;
-    if (!this.transactions.forward(message, serverKey, this.tlsFlow(destination), true, packet => this.writeToSocket(destination, packet))) this.removeClient(message.getTransactionKey());
+    if (!this.transactions.forward(message, serverKey, this.tlsFlow(destination), true, packet => this.writeToSocket(destination, packet), { scope: binding.domain, source: 'internal', sourceFlow: `pbx:${binding.domain.toLowerCase()}`, destinationFlow: this.tlsFlow(destination), sourceAddress: source.remoteAddress ?? '', destinationAddress: binding.clientAddress })) this.removeClient(message.getTransactionKey());
   }
 
   private handleUpstreamIdleTimeout(key: string, socket: Socket): void {

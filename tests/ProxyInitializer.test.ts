@@ -31,9 +31,9 @@ describe('proxy initialization', () => {
     expect(udp.start).not.toHaveBeenCalled(); expect(tls.start).toHaveBeenCalledOnce();
   });
 
-  it('rejects media rewriting without an RTP relay', () => {
+  it('rejects unknown media modes', () => {
     vi.stubEnv('MEDIA_MODE', 'proxy');
-    expect(() => new Config()).toThrow('does not relay RTP');
+    expect(() => new Config()).toThrow('MEDIA_MODE must be passthrough or rtpengine');
   });
 });
 

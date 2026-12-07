@@ -151,7 +151,7 @@ If listener ports change, update Docker publications and network rules according
 | `HTTP_PORT` | `8080` | Dashboard/API listener port. |
 | `HTTP_CORS_ORIGINS` | Empty | Comma-separated allowed browser origins; CORS does not authenticate access. |
 | `LOG_LEVEL` | `info` | `error`, `warn`, `info` or `debug`. |
-| `MEDIA_MODE` | `passthrough` | Only supported value; other values fail startup. |
+| `MEDIA_MODE` | `passthrough` | Default leaves SDP unchanged. Optional `rtpengine` enables configured media control; see [media integration](docs/rtpengine.md). |
 
 For TLS-only operation, update `compose.local.yml` with these entries and the real certificate
 mounts, retaining its `PROXY_IP` entry:
@@ -179,8 +179,7 @@ Phones must validate the relay certificate; the relay must validate upstream PBX
 Inbound PBX connections still rely on discovered source identity, so isolate the backend network.
 
 SIP TLS protects signalling. Configure and verify SRTP/DTLS-SRTP at the actual endpoints or
-an external media relay to protect audio. SIPRelay does not anchor RTP, perform ICE/TURN,
-rewrite SDP or remove the need to configure media NAT/firewall traversal.
+an external media relay to protect audio. Passthrough mode does not anchor RTP or rewrite SDP. Optional [RTPengine integration](docs/rtpengine.md) coordinates media anchoring and SDP rewriting; NAT, encryption, firewall and any TURN configuration remain deployment responsibilities.
 
 ## Push-device storage
 
@@ -365,3 +364,11 @@ integration tests, with credentialed mobile tests and longer soak runs on truste
 
 Review the [security requirements](docs/security-review.md), [standards gaps](docs/standards-review.md)
 and [architecture](docs/architecture.md) before deployment or extending the implementation.
+
+### Sleeping mobile registrations
+
+See [sleeping phones](docs/sleeping-phones.md) for finite registration lifetimes, registrar settings, persistence and native application handover, and the [carrier-free Asterisk lab](examples/sleeping-phone-lab/README.md) for repeatable signaling verification.
+
+### Optional RTPengine media control
+
+RTPengine support is disabled by default. See [configuration, security and compatibility](docs/rtpengine.md) and the explicit [Compose override](examples/rtpengine/compose.yaml). The default stack opens no media-control socket and starts no RTPengine service.

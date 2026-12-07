@@ -38,7 +38,7 @@ selection belongs in the composition root until additional implementations actua
 - `RegistrationService`: track a forwarded REGISTER and apply its accepted result. Final
   responses clear pending state through one cleanup path; provisional responses retain it.
 
-Media stays passthrough. The dormant SDP-rewriting method and its two dependencies were removed.
+Media defaults to passthrough. An optional transport-independent RTPengine handler now coordinates SDP offer/answer rewriting and media lifecycle after transaction validation. See [RTPengine integration](rtpengine.md). No RTPengine dependency is created while passthrough is selected.
 
 ## Push provider strategies
 

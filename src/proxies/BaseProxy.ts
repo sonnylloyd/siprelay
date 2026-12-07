@@ -1,3 +1,4 @@
+import { MediaHandler } from '../media/types';
 import { TransactionLayer } from '../sip/transactions/TransactionLayer';
 import { IngressLimiter } from '../security/IngressLimiter';
 import crypto from 'crypto';
@@ -39,13 +40,15 @@ export abstract class BaseProxy implements Proxy {
   constructor(
     records: IRecordStore,
     logger: Logger,
-    registrationStore: RegistrationStore
+    registrationStore: RegistrationStore,
+    media?: MediaHandler
   ) {
     this.records = records;
     this.routeResolver = new PbxRouteResolver(records);
     this.logger = logger;
     this.clientMap = new Map();
     this.transactions = new TransactionLayer({
+      media,
       onError: error => this.logger.error('SIP transaction transport error', error),
       onClientTerminated: key => this.removeClient(key),
     });

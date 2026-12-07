@@ -47,7 +47,7 @@ base operating-system image or prove absence of vulnerabilities.
    version is 1.2. UDP flow checks use address/port; an on-path attacker or a packet spoofing
    those values is outside their protection. Signalling over UDP remains readable and mutable.
 3. **Require encrypted media in the phones and PBX.** TLS protects SIP signalling, not RTP.
-   This service passes SDP through and does not relay or encrypt media. Configure and verify
+   Passthrough mode leaves SDP unchanged and does not relay or encrypt media. Optional [RTPengine integration](rtpengine.md) now provides separately configured media control; encryption and network policy still require explicit deployment configuration. Configure and verify
    SRTP/DTLS-SRTP with authenticated key negotiation on the actual endpoints. Check that
    fallback to clear RTP is prohibited. SIPRelay cannot enforce this end-to-end requirement.
 4. **Isolate PBX and Docker networks.** Backend identity relies on discovered endpoint identity

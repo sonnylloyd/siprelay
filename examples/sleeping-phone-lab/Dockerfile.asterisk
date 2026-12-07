@@ -1,0 +1,3 @@
+FROM ubuntu:26.04
+RUN apt-get update && apt-get install -y --no-install-recommends asterisk ca-certificates && rm -rf /var/lib/apt/lists/*
+CMD ["/bin/sh", "/lab/start-asterisk.sh"]

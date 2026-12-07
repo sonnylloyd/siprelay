@@ -1,3 +1,5 @@
+import { RtpengineMedia } from './media/RtpengineMedia';
+import { RtpengineClient } from './media/RtpengineClient';
 import { TcpProxy } from './proxies/TcpProxy';
 import { createContainer, asClass, asFunction, InjectionMode } from 'awilix';
 import { Config } from './configurations';
@@ -13,6 +15,7 @@ import { PushCoordinator } from './push/PushCoordinator';
 import { createPushStorage } from './store/persistence/createPushStorage';
 
 interface ApplicationDependencies {
+  media: RtpengineMedia | undefined;
   logger: Logger;
   config: Config;
   records: IRecordStore;
@@ -31,6 +34,8 @@ interface ApplicationDependencies {
 const container = createContainer<ApplicationDependencies>({ injectionMode: InjectionMode.PROXY });
 
 container.register({
+  media: asFunction(({ config, logger }: ApplicationDependencies) => config.RTPENGINE
+    ? new RtpengineMedia(new RtpengineClient(config.RTPENGINE), config.RTPENGINE, logger) : undefined).singleton(),
   logger: asClass(ConsoleLogger).singleton(),
   config: asClass(Config).singleton(),
   records: asClass(MemoryStore).singleton(),
@@ -40,14 +45,14 @@ container.register({
   pushService: asFunction(({ config }: ApplicationDependencies) => new PushService(config)).singleton(),
   pushCoordinator: asFunction(({ registrationStore, pushService, logger }: ApplicationDependencies) =>
     new PushCoordinator(registrationStore, pushService, logger)).singleton(),
-  udpProxy: asFunction(({ records, config, logger, registrationStore, pushCoordinator }: ApplicationDependencies) =>
-    new UdpProxy(records, config, logger, registrationStore, { pushCoordinator })).singleton(),
-  tcpProxy: asFunction(({ records, config, logger, registrationStore, pushCoordinator }: ApplicationDependencies) =>
-    new TcpProxy(records, config, logger, registrationStore, { pushCoordinator })).singleton(),
-  tlsProxy: asFunction(({ records, config, logger, registrationStore, pushCoordinator }: ApplicationDependencies) =>
-    new TlsProxy(records, config, logger, registrationStore, { pushCoordinator })).singleton(),
-  apiServer: asFunction(({ config, logger, records, registrationStore }: ApplicationDependencies) =>
-    new ApiServer(config, logger, records, () => registrationStore.storageHealthy)).singleton(),
+  udpProxy: asFunction(({ records, config, logger, registrationStore, pushCoordinator, media }: ApplicationDependencies) =>
+    new UdpProxy(records, config, logger, registrationStore, { pushCoordinator, media })).singleton(),
+  tcpProxy: asFunction(({ records, config, logger, registrationStore, pushCoordinator, media }: ApplicationDependencies) =>
+    new TcpProxy(records, config, logger, registrationStore, { pushCoordinator, media })).singleton(),
+  tlsProxy: asFunction(({ records, config, logger, registrationStore, pushCoordinator, media }: ApplicationDependencies) =>
+    new TlsProxy(records, config, logger, registrationStore, { pushCoordinator, media })).singleton(),
+  apiServer: asFunction(({ config, logger, records, registrationStore, media }: ApplicationDependencies) =>
+    new ApiServer(config, logger, records, () => registrationStore.storageHealthy && (!media || media.healthy))).singleton(),
   proxyInitializer: asFunction(({ udpProxy, config, logger }: ApplicationDependencies) =>
     // Keep TLS lazy: loading certificates is only valid when TLS is enabled.
     new ProxyInitializer(udpProxy, () => container.resolve('tlsProxy'), config, logger, () => container.resolve('tcpProxy'))).singleton(),

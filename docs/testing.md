@@ -89,3 +89,7 @@ PUSH_STORAGE=mysql node scripts/check-push-storage.cjs
 The check uses a mock push sender, so it needs no APNs/FCM credentials and does not wake a
 real phone. It creates unique tenant fixtures and removes them afterward. It verifies restart
 recovery, route identity, dormant-device deferral, tenant isolation, token rotation and removal.
+
+## Optional media proxy verification
+
+Run `python3 scripts/check-rtpengine.py` for the isolated real-engine SIP/SRTP lab. Read [RTPengine integration](rtpengine.md) for the compatibility requirement, tested scope and remaining deployment acceptance work.
