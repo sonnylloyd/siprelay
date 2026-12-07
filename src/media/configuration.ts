@@ -1,4 +1,6 @@
 export interface RtpengineConfiguration {
+  externalProtocol?: "RTP/AVP" | "RTP/SAVP";
+  internalProtocol?: "RTP/AVP" | "RTP/SAVP";
   host: string;
   port: number;
   timeoutMs: number;

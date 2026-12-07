@@ -1,3 +1,5 @@
+import { InboundNumberRegistry } from './carrier/InboundNumberRegistry';
+import { CarrierRouting } from './carrier/CarrierRouting';
 import { RtpengineMedia } from './media/RtpengineMedia';
 import { RtpengineClient } from './media/RtpengineClient';
 import { TcpProxy } from './proxies/TcpProxy';
@@ -15,7 +17,10 @@ import { PushCoordinator } from './push/PushCoordinator';
 import { createPushStorage } from './store/persistence/createPushStorage';
 
 interface ApplicationDependencies {
+  inboundNumbers: InboundNumberRegistry;
   media: RtpengineMedia | undefined;
+  carrierMedia: RtpengineMedia | undefined;
+  carrierProxy: TlsProxy | undefined;
   logger: Logger;
   config: Config;
   records: IRecordStore;
@@ -34,14 +39,24 @@ interface ApplicationDependencies {
 const container = createContainer<ApplicationDependencies>({ injectionMode: InjectionMode.PROXY });
 
 container.register({
-  media: asFunction(({ config, logger }: ApplicationDependencies) => config.RTPENGINE
+  inboundNumbers: asClass(InboundNumberRegistry).singleton(),
+  carrierMedia: asFunction(({ config, logger }: ApplicationDependencies) => {
+    if (!config.CARRIER_ROUTES) return;
+    if (!config.RTPENGINE || !config.SIP_TLS_REJECT_UNAUTHORIZED) throw new Error('Carrier mode requires RTPengine and verified TLS');
+    const policy = { ...config.RTPENGINE, namespace: config.RTPENGINE.namespace + '-carrier', externalProtocol: config.CARRIER_EXTERNAL_MEDIA_PROFILE,
+      internalProtocol: 'RTP/SAVP' as const, externalRequireSrtp: config.CARRIER_EXTERNAL_MEDIA_PROFILE === 'RTP/SAVP', internalRequireSrtp: true };
+    return new RtpengineMedia(new RtpengineClient(policy), policy, logger);
+  }).singleton(),
+  carrierProxy: asFunction(({ config, logger, records, registrationStore, carrierMedia, inboundNumbers }: ApplicationDependencies) => config.CARRIER_ROUTES
+    ? new TlsProxy(records, { ...config, SIP_TLS_PORT: config.CARRIER_TLS_PORT }, logger, registrationStore, { media: carrierMedia, carrierRouting: new CarrierRouting(config.CARRIER_ROUTES, records, inboundNumbers) }) : undefined).singleton(),
+  media: asFunction(({ config, logger }: ApplicationDependencies) => config.RTPENGINE && !config.CARRIER_ROUTES
     ? new RtpengineMedia(new RtpengineClient(config.RTPENGINE), config.RTPENGINE, logger) : undefined).singleton(),
   logger: asClass(ConsoleLogger).singleton(),
   config: asClass(Config).singleton(),
   records: asClass(MemoryStore).singleton(),
   registrationStore: asFunction(({ config, logger }: ApplicationDependencies) => new RegistrationStore(createPushStorage(config), logger)).singleton(),
-  serviceWatcher: asFunction(({ records, logger }: ApplicationDependencies) =>
-    new DockerWatcher(records, logger)).singleton(),
+  serviceWatcher: asFunction(({ records, logger, inboundNumbers }: ApplicationDependencies) =>
+    new DockerWatcher(records, logger, undefined, inboundNumbers)).singleton(),
   pushService: asFunction(({ config }: ApplicationDependencies) => new PushService(config)).singleton(),
   pushCoordinator: asFunction(({ registrationStore, pushService, logger }: ApplicationDependencies) =>
     new PushCoordinator(registrationStore, pushService, logger)).singleton(),
@@ -51,11 +66,11 @@ container.register({
     new TcpProxy(records, config, logger, registrationStore, { pushCoordinator, media })).singleton(),
   tlsProxy: asFunction(({ records, config, logger, registrationStore, pushCoordinator, media }: ApplicationDependencies) =>
     new TlsProxy(records, config, logger, registrationStore, { pushCoordinator, media })).singleton(),
-  apiServer: asFunction(({ config, logger, records, registrationStore, media }: ApplicationDependencies) =>
-    new ApiServer(config, logger, records, () => registrationStore.storageHealthy && (!media || media.healthy))).singleton(),
+  apiServer: asFunction(({ config, logger, records, registrationStore, media, carrierMedia }: ApplicationDependencies) =>
+    new ApiServer(config, logger, records, () => registrationStore.storageHealthy && (!media || media.healthy) && (!carrierMedia || carrierMedia.healthy))).singleton(),
   proxyInitializer: asFunction(({ udpProxy, config, logger }: ApplicationDependencies) =>
     // Keep TLS lazy: loading certificates is only valid when TLS is enabled.
-    new ProxyInitializer(udpProxy, () => container.resolve('tlsProxy'), config, logger, () => container.resolve('tcpProxy'))).singleton(),
+    new ProxyInitializer(udpProxy, () => container.resolve('tlsProxy'), config, logger, () => container.resolve('tcpProxy'), () => container.resolve('carrierProxy'))).singleton(),
 });
 
 export { container };

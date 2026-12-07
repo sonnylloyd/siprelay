@@ -1,10 +1,14 @@
 import { readMediaMode, readRtpengineConfiguration } from '../media/configuration';
+import { readCarrierConfiguration } from '../carrier/CarrierRouting';
 import dotenv from 'dotenv';
 import { isIP } from 'node:net';
 
 dotenv.config();
 
 export class Config {
+  public readonly CARRIER_ROUTES = readCarrierConfiguration();
+  public readonly CARRIER_TLS_PORT = readCarrierPort();
+  public readonly CARRIER_EXTERNAL_MEDIA_PROFILE = readCarrierProfile();
   public readonly PUSH_STORAGE = readPushStorage();
   public readonly PUSH_SQLITE_PATH = readSqlitePath();
   public readonly PUSH_MYSQL_HOST = readMysqlHost();
@@ -76,4 +80,15 @@ function readMysqlHost(): string {
     throw new Error('PUSH_MYSQL_HOST must be a DNS hostname when MySQL TLS is enabled');
   }
   return host;
+}
+
+function readCarrierPort(): number {
+  const port = Number(process.env.CARRIER_TLS_PORT ?? 5081);
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || (process.env.CARRIER_ROUTES_FILE && port === (Number(process.env.SIP_TLS_PORT) || 5061))) throw new Error('Invalid or conflicting CARRIER_TLS_PORT');
+  return port;
+}
+function readCarrierProfile(): 'RTP/AVP' | 'RTP/SAVP' {
+  const profile = process.env.CARRIER_EXTERNAL_MEDIA_PROFILE ?? 'RTP/SAVP';
+  if (profile !== 'RTP/AVP' && profile !== 'RTP/SAVP') throw new Error('Invalid CARRIER_EXTERNAL_MEDIA_PROFILE');
+  return profile;
 }

@@ -1,3 +1,4 @@
+import { InboundNumberRegistry, inboundNumbersFromLabels } from '../carrier/InboundNumberRegistry';
 import Docker, { ContainerInfo, ContainerInspectInfo, GetEventsOptions } from 'dockerode';
 import { IRecordStore, IPValue } from './../store';
 import { Labels } from '../constants';
@@ -23,7 +24,8 @@ export class DockerWatcher implements ServiceWatcher {
   constructor(
     private readonly records: IRecordStore,
     private readonly logger: Logger,
-    private readonly docker = new Docker()
+    private readonly docker = new Docker(),
+    private readonly inboundNumbers = new InboundNumberRegistry()
   ) {}
 
   public async update(): Promise<void> {
@@ -33,6 +35,7 @@ export class DockerWatcher implements ServiceWatcher {
       const activeHostnames = this.collectActiveHostnames(containers);
 
       this.purgeMissingContainers(seenContainerIds);
+      this.inboundNumbers.reconcile(seenContainerIds);
       this.purgeStaleRecords(activeHostnames);
       this.logger.info('PBX routing map refreshed');
     } catch (error) {
@@ -101,7 +104,13 @@ export class DockerWatcher implements ServiceWatcher {
         return;
       }
 
+      const labels = this.extractLabels(info) ?? {};
+      const domain = labels[Labels.SIP_PROXY_HOST];
       const routing = this.extractRoutingInfo(info);
+      const parsed = domain ? inboundNumbersFromLabels(domain, labels) : undefined;
+      const assignment = parsed ? { ...parsed, valid: parsed.valid && Boolean(routing?.tlsPort) } : undefined;
+      this.inboundNumbers.replace(containerId, assignment, domain);
+      if (assignment && !assignment.valid) this.logger.warn(`Invalid inbound number labels or TLS route for container ${containerId}; configuration fallback disabled for its domain`);
       if (!routing || !routing.hostname) return;
 
       const record: IPValue = {
@@ -307,6 +316,7 @@ export class DockerWatcher implements ServiceWatcher {
   }
 
   private handleStopEvent(containerId: string, fallbackHostname?: string): void {
+    this.inboundNumbers.remove(containerId);
     const hostname = (this.containerHosts.get(containerId) ?? fallbackHostname)?.toLowerCase();
     if (!hostname) {
       this.logger.warn(`Unable to resolve hostname for container ${containerId} on stop event`);

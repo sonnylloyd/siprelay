@@ -447,7 +447,9 @@ export class RtpengineMedia implements MediaHandler {
       target === "external"
         ? this.config.externalTemplate
         : this.config.internalTemplate;
+    const protocol = target === "external" ? this.config.externalProtocol : this.config.internalProtocol;
     const parameters: NgMessage = {
+      ...(protocol ? { "transport protocol": protocol } : {}),
       command,
       "call-id": session.id,
       "from-tag": from,

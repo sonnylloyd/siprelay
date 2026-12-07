@@ -9,10 +9,18 @@ export class ProxyInitializer {
     private readonly tlsProxy: () => Proxy,
     private readonly config: Config,
     private readonly logger: Logger,
-    private readonly tcpProxy?: () => Proxy
+    private readonly tcpProxy?: () => Proxy,
+    private readonly carrierProxy?: () => Proxy | undefined
   ) {}
 
   public start(): void {
+    // A carrier edge must never expose a phone forwarding listener under its trusted trunk IP.
+    if (this.config.CARRIER_ROUTES) {
+      const carrier = this.carrierProxy?.();
+      if (!carrier) throw new Error('Carrier listener is not configured');
+      carrier.start();
+      return;
+    }
     if (this.config.SIP_UDP_ENABLED !== false) this.udpProxy.start();
     if (this.config.SIP_TCP_ENABLED !== false) this.tcpProxy?.().start();
     this.startTlsIfAvailable();

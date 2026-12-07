@@ -1,3 +1,4 @@
+import { CarrierRoute, CarrierRouting } from '../carrier/CarrierRouting';
 import { MediaHandler } from '../media/types';
 import { checkProxyRequest } from '../sip/ProxyRequestPolicy';
 import { PushCoordinator } from '../push/PushCoordinator';
@@ -17,6 +18,7 @@ type ServerFactory = (options: tls.TlsOptions, listener: ConnectionListener) => 
 
 export type StreamProxyOverrides = {
   media?: MediaHandler;
+  carrierRouting?: CarrierRouting;
   transport?: 'TCP' | 'TLS';
   tlsOptions?: tls.TlsOptions;
   pushCoordinator?: PushCoordinator;
@@ -25,6 +27,8 @@ export type StreamProxyOverrides = {
 };
 
 export class StreamProxy extends BaseProxy {
+  private readonly carrierRouting?: CarrierRouting;
+  private readonly carrierCalls = new Map<string, { route: CarrierRoute; origin: Socket; destination?: Socket; expires: number }>();
   private readonly incomingSockets = new Set<Socket>();
   private readonly registrationService: RegistrationService;
   private readonly pushCoordinator?: PushCoordinator;
@@ -50,7 +54,9 @@ export class StreamProxy extends BaseProxy {
   ) {
     super(records, logger, registrationStore, overrides.media);
     this.config = config;
+    this.carrierRouting = overrides.carrierRouting;
     this.transport = overrides.transport ?? 'TLS';
+    if (this.carrierRouting && this.transport !== 'TLS') throw new Error('Carrier routing requires TLS');
     this.upstreamCa = this.transport === 'TLS' && config.SIP_TLS_CA_PATH ? fs.readFileSync(config.SIP_TLS_CA_PATH) : undefined;
     this.registrationService = new RegistrationService(registrationStore, logger, 30_000, config.SIP_REGISTRATION_MODE);
     this.pushCoordinator = overrides.pushCoordinator;
@@ -73,7 +79,7 @@ export class StreamProxy extends BaseProxy {
   private handleIncomingConnection(socket: Socket): void {
     if (this.incomingSockets.size >= 2_000) { socket.destroy(); return; }
     this.incomingSockets.add(socket);
-    socket.setTimeout?.(60_000, () => socket.destroy());
+    socket.setTimeout?.(this.carrierRouting ? 0 : 60_000, () => socket.destroy());
     this.frameDecoders.set(socket, new SipFrameDecoder());
     socket.on('data', (chunk) => this.handleSocketData(socket, chunk));
     socket.on('error', (err) => this.handleSocketError(socket, err));
@@ -98,6 +104,10 @@ export class StreamProxy extends BaseProxy {
         continue;
       }
 
+      if (this.carrierRouting) {
+        void this.forwardCarrierRequest(socket, sipMessage).catch(() => this.sendResponse(socket, sipMessage, 503, 'Service Unavailable'));
+        continue;
+      }
       const peerIp = socket.remoteAddress?.replace(/^::ffff:/, '');
       const peers = Object.entries(this.records.getAllRecords()).filter(([, record]) => record.ip === peerIp && this.getPort(record));
       const targetDomain = sipMessage.getAddressOfRecord()?.host;
@@ -218,6 +228,10 @@ export class StreamProxy extends BaseProxy {
     this.transactions.receiveResponse(sipMessage, this.tlsFlow(socket), () => {
       this.dialogs.observeResponse(sipMessage, clientInfo.dialog);
       this.registrationService.handleResponse(sipMessage);
+      if (this.carrierRouting && sipMessage.getCSeqMethod() === 'BYE' && (sipMessage.getStatusCode() ?? 0) >= 200) {
+        const call = this.carrierCalls.get(sipMessage.getCallId()!);
+        if (call) call.expires = Date.now() + 32000;
+      }
     });
   }
 
@@ -371,7 +385,65 @@ export class StreamProxy extends BaseProxy {
       this.handleClientResponse(socket, sipMessage, sipMessage.getCallId());
       return;
     }
+    if (this.carrierRouting) {
+      void this.forwardCarrierRequest(socket, sipMessage).catch(() => this.sendResponse(socket, sipMessage, 503, 'Service Unavailable'));
+      return;
+    }
     this.forwardPbxRequest(upstreamKey, socket, sipMessage);
+  }
+
+  /** Dedicated carrier listener: static trust first, then flow/tag-pinned dialog controls. */
+  private async forwardCarrierRequest(socket: Socket, message: SipMessage): Promise<void> {
+    const flow = this.tlsFlow(socket);
+    message.setReceived(socket.remoteAddress ?? '', socket.remotePort ?? 5061);
+    if (this.transactions.receiveRequest(message, flow, true, packet => this.writeToSocket(socket, packet))) return;
+    if (this.rejectUnsupportedRequest(socket, message)) return;
+    const reject = (status: number, reason: string) => { if (message.getMethod() !== 'ACK') this.sendResponse(socket, message, status, reason); };
+    if (message.hasUnsafeRouting(this.config.PROXY_IP, true)) { reject(403, 'Forbidden'); return; }
+    const routeScope = message.takeProxyRoute(this.config.PROXY_IP);
+    const now = Date.now();
+    for (const [key, call] of this.carrierCalls) if (call.expires <= now) this.carrierCalls.delete(key);
+    const id = message.getCallId()!;
+    let call = this.carrierCalls.get(id);
+    const initial = !message.isInDialog() && message.getMethod() === 'INVITE';
+    if (initial) {
+      const route = this.carrierRouting!.resolve(message, socket.remoteAddress ?? '', this.config.PROXY_IP);
+      if (!route || routeScope) { reject(403, 'Forbidden'); return; }
+      // A configured outbound-proxy Route has no dialog scope; it is this hop, not the carrier's next hop.
+      message.removeHeader('Route');
+      if (call && (call.origin !== socket || call.route.scope !== route.scope)) { reject(482, 'Loop Detected'); return; }
+      if (!call) {
+        if (this.carrierCalls.size >= 10000) { reject(503, 'Service Unavailable'); return; }
+        call = { route, origin: socket, expires: now + 180000 };
+        this.carrierCalls.set(id, call);
+      }
+    }
+    if (!call || (socket !== call.origin && socket !== call.destination) || (routeScope && routeScope !== call.route.scope)) { reject(481, 'Call/Transaction Does Not Exist'); return; }
+    if (!['INVITE', 'ACK', 'BYE', 'CANCEL', 'UPDATE', 'INFO', 'PRACK'].includes(message.getMethod() ?? '')) { reject(405, 'Method Not Allowed'); return; }
+    const owner = this.tlsFlow(call.origin), scope = call.route.scope;
+    if (!this.dialogs.authorize(message, scope, owner)) { reject(481, 'Call/Transaction Does Not Exist'); return; }
+    if (!this.dialogs.trackInvite(message, scope, owner)) { reject(503, 'Service Unavailable'); return; }
+    if (!message.decrementMaxForwards()) { reject(483, 'Too Many Hops'); return; }
+    const reverse = socket !== call.origin;
+    const destination = reverse ? call.origin : call.destination ?? await this.ensureUpstreamConnection(call.route.target);
+    if (!reverse) call.destination = destination;
+    if (socket.destroyed || destination.destroyed) { reject(503, 'Service Unavailable'); return; }
+    call.expires = now + (message.isInDialog() ? 86400000 : 180000);
+    // Caller identity is authorized from From, never supplied asserted-identity headers.
+    for (const header of ['P-Asserted-Identity', 'P-Preferred-Identity', 'Remote-Party-ID', 'Diversion', 'History-Info', 'Referred-By']) message.removeHeader(header);
+    const source = reverse ? (call.route.source === 'external' ? 'internal' : 'external') : call.route.source;
+    // Outbound digest belongs to the PBX and its fixed assigned carrier; incoming credentials have no authority here.
+    if (source === 'external') { message.removeHeader('Authorization'); message.removeHeader('Proxy-Authorization'); }
+    const branch = this.createProxyBranch(message, scope, flow);
+    const serverKey = this.transactions.serverKey(message, flow);
+    this.addProxyHeaders(message, 'TLS', this.config.PROXY_IP, this.getListenPort(), scope, branch);
+    if (message.getMethod() !== 'ACK' && !this.storeClient(message.getTransactionKey(), socket.remoteAddress ?? '', socket.remotePort ?? 5061, {
+      proxyBranch: branch, transportSocket: socket, responseSocket: destination, managed: true,
+      dialog: this.dialogs.context(message, scope, owner),
+    })) { reject(503, 'Service Unavailable'); return; }
+    if (!this.transactions.forward(message, serverKey, this.tlsFlow(destination), true, packet => this.writeToSocket(destination, packet), {
+      scope, source, sourceFlow: flow, destinationFlow: this.tlsFlow(destination), sourceAddress: socket.remoteAddress ?? '', destinationAddress: destination.remoteAddress ?? call.route.target.ip,
+    })) this.removeClient(message.getTransactionKey());
   }
 
   private forwardPbxRequest(upstreamKey: string, socket: Socket, message: SipMessage): void {
@@ -429,6 +501,10 @@ export class StreamProxy extends BaseProxy {
   }
 
   private handleUpstreamIdleTimeout(key: string, socket: Socket): void {
+    if (this.carrierRouting && [...this.carrierCalls.values()].some(call => call.destination === socket && call.expires > Date.now())) {
+      this.resetIdleTimer(key, socket);
+      return;
+    }
     this.logger.info(`Closing idle upstream TLS connection ${key}`);
     socket.destroy();
     this.frameDecoders.delete(socket);

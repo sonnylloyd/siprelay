@@ -1,0 +1,43 @@
+# Opt-in alongside docker-compose.yml and examples/rtpengine/compose.yaml.
+# This separate namespace keeps trunk identification distinct from phone traffic.
+services:
+  carrier-relay:
+    image: siprelay:latest
+    build: .
+    restart: unless-stopped
+    environment:
+      MEDIA_MODE: rtpengine
+      RTPENGINE_HOST: rtpengine-control
+      RTPENGINE_NAMESPACE: carrier-edge
+      CARRIER_ROUTES_FILE: /run/siprelay/carriers.json
+      CARRIER_TLS_PORT: 5081
+      CARRIER_EXTERNAL_MEDIA_PROFILE: ${CARRIER_EXTERNAL_MEDIA_PROFILE:-RTP/SAVP}
+      PROXY_IP: ${CARRIER_PROXY_HOST:?Set the public carrier SIP DNS name}
+      SIP_UDP_ENABLED: '0'
+      SIP_TCP_ENABLED: '0'
+      SIP_TLS_KEY_PATH: /ssl/server.key
+      SIP_TLS_CERT_PATH: /ssl/server.crt
+      SIP_TLS_CA_PATH: /ssl/ca.crt
+      SIP_TLS_REJECT_UNAUTHORIZED: '1'
+    ports:
+      - '5081:5081/tcp'
+    volumes:
+      - type: bind
+        source: ${CARRIER_ROUTES_HOST_FILE:?Set the operator carrier JSON file}
+        target: /run/siprelay/carriers.json
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${CARRIER_TLS_DIRECTORY:?Set the private carrier edge certificate directory}
+        target: /ssl
+        read_only: true
+        bind: { create_host_path: false }
+      # Discovery needs privileged Docker API access, even with a read-only mount.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    group_add:
+      - '${DOCKER_SOCK_GID:?Set the Docker socket group}'
+    networks:
+      sip-net: {}
+      media-control: {}
+    depends_on:
+      - rtpengine

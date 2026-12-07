@@ -372,3 +372,7 @@ See [sleeping phones](docs/sleeping-phones.md) for finite registration lifetimes
 ### Optional RTPengine media control
 
 RTPengine support is disabled by default. See [configuration, security and compatibility](docs/rtpengine.md) and the explicit [Compose override](examples/rtpengine/compose.yaml). The default stack opens no media-control socket and starts no RTPengine service.
+
+Optional static carrier routing: [configuration and isolation](docs/carrier-routing.md). Disabled unless explicitly configured.
+
+Carrier incoming numbers may optionally be discovered through `sip-proxy-inbound-carrier` and `sip-proxy-inbound-numbers` container labels. Containers with neither incoming label retain configuration fallback; invalid or conflicting assignments fail closed. See [incoming-number labels](docs/carrier-routing.md#optional-incoming-number-labels).
